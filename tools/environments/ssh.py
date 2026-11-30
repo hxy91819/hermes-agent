@@ -6,6 +6,7 @@ import logging
 import os
 import shlex
 import shutil
+import socket
 import stat
 import subprocess
 import tempfile
@@ -101,9 +102,60 @@ def _is_scratch_dir(path: Path) -> bool:
     return False
 
 
-def _is_control_socket_bind_error(returncode: int | None, output: str | None) -> bool:
-    """True when OpenSSH exited 255 because binding its ControlMaster Unix listener failed."""
-    return returncode == 255 and _SSH_CONTROL_BIND_ERROR in (output or "")
+def _is_control_socket_bind_error(
+    returncode: int | None,
+    output: str | None,
+    socket_path: Path | None = None,
+) -> bool:
+    """True when OpenSSH exited 255 with a ControlMaster unix_listener bind diagnostic."""
+    if returncode != 255 or not output:
+        return False
+    target = os.fspath(socket_path) if socket_path is not None else None
+    for line in output.splitlines():
+        if _SSH_CONTROL_BIND_ERROR not in line:
+            continue
+        if target is None or target in line:
+            return True
+    return False
+
+
+def _local_control_bind_is_broken(socket_path: Path) -> bool:
+    """Return True only when local OS checks prove OpenSSH could not bind *socket_path*.
+
+    Called only on the rare ``returncode == 255`` + ``unix_listener`` path when the
+    ControlMaster is not alive, so we never re-run a remote command unless local binding
+    is provably broken (missing/unwritable/symlinked dir, path budget, or failed bind).
+    """
+    control_dir = socket_path.parent
+    try:
+        st = control_dir.lstat()
+    except OSError:
+        return True
+    euid = os.geteuid()  # windows-footgun: ok — POSIX only (_SSH_MULTIPLEX)
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != euid or (st.st_mode & 0o077):
+        return True
+    if len(os.fsencode(control_dir)) > _CONTROL_DIR_MAX_BYTES:
+        return True
+    try:
+        sock_st = socket_path.lstat()
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return True
+    else:
+        if not stat.S_ISSOCK(sock_st.st_mode):
+            return True
+    probe = Path(f"{socket_path}.{os.urandom(8).hex()}")
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        sock.bind(os.fspath(probe))
+    except OSError:
+        return True
+    finally:
+        sock.close()
+        with contextlib.suppress(OSError):
+            probe.unlink()
+    return False
 
 
 def _open_control_dir(*, exclude: Iterable[Path] = ()) -> Path:
@@ -113,10 +165,10 @@ def _open_control_dir(*, exclude: Iterable[Path] = ()) -> Path:
     which both blows the AF_UNIX ``sun_path`` cap (108 bytes Linux / 104 macOS) once
     ``hermes-ssh/`` + the 16-hex socket name + OpenSSH's 17-byte ControlMaster suffix are
     appended AND is periodically pruned after 24h idle. Prefer an explicit
-    ``HERMES_SSH_CONTROL_DIR``, then ``XDG_RUNTIME_DIR``, then a non-scratch ``TMPDIR``,
-    then a per-uid /tmp directory. Every candidate must fit the complete listener path in
-    bytes and be owned by this uid. Never adopt a shared /tmp/hermes-ssh directory another
-    uid could pre-create."""
+    ``HERMES_SSH_CONTROL_DIR``, then a non-scratch ``XDG_RUNTIME_DIR``, then a non-scratch
+    ``TMPDIR``, then a per-uid /tmp directory. Every candidate must fit the complete listener
+    path in bytes and be owned by this uid. Never adopt a shared /tmp/hermes-ssh directory
+    another uid could pre-create."""
     # No ControlMaster/AF_UNIX on Windows; %TEMP% is already per-user.
     if os.name == "nt":
         control_dir = Path(tempfile.gettempdir()) / "hermes-ssh"
@@ -131,8 +183,10 @@ def _open_control_dir(*, exclude: Iterable[Path] = ()) -> Path:
         if explicit_path.is_absolute() and not _is_scratch_dir(explicit_path):
             candidates.append(explicit_path)
     xdg = os.environ.get("XDG_RUNTIME_DIR", "").strip()
-    if xdg and Path(xdg).is_absolute():
-        candidates.append(Path(xdg) / "hermes-ssh")
+    if xdg:
+        xdg_path = Path(xdg)
+        if xdg_path.is_absolute() and not _is_scratch_dir(xdg_path):
+            candidates.append(xdg_path / "hermes-ssh")
     temp_root = Path(tempfile.gettempdir())
     if not _is_scratch_dir(temp_root):
         candidates.append(temp_root / "hermes-ssh")
@@ -256,12 +310,56 @@ class SSHEnvironment(BaseEnvironment):
             return self._set_control_dir(_open_control_dir(exclude=(current,) if existed else ()))
         return self._ensure_control_dir()
 
+    def _control_master_is_alive(self, socket_path: Path) -> bool:
+        """Return True when the ControlMaster at *socket_path* responds to ``ssh -O check``."""
+        if not _SSH_MULTIPLEX:
+            return False
+        try:
+            st = socket_path.lstat()
+        except OSError:
+            return False
+        if not stat.S_ISSOCK(st.st_mode):
+            return False
+        cmd = ["ssh", "-o", f"ControlPath={socket_path}", "-O", "check"]
+        cmd.extend(self._target_flags("-p"))
+        cmd.append(f"{self.user}@{self.host}")
+        try:
+            res = subprocess.run(cmd, capture_output=True, timeout=5, stdin=subprocess.DEVNULL, check=False)
+        except (OSError, subprocess.SubprocessError):
+            return False
+        return res.returncode == 0
+
+    def _classify_control_bind_failure(
+        self,
+        socket_path: Path,
+        returncode: int | None,
+        output: str | None,
+    ) -> str:
+        """Classify a potential ControlMaster bind error as ``none``, ``retry``, or ``evict``.
+
+        - ``none``: not a bind error for our ControlPath, OR our ControlMaster is alive (so the
+          remote command itself exited 255 and printed matching text — never retry or evict).
+        - ``retry``: our ControlMaster is not alive AND local OS checks prove binding
+          *socket_path* fails right now (remote command could not have started).
+        - ``evict``: our ControlMaster is not alive and output matched our ControlPath bind
+          error, but local binding looks healthy — remote command may have run, so do NOT retry.
+        """
+        if not (_SSH_MULTIPLEX and _is_control_socket_bind_error(returncode, output, socket_path)):
+            return "none"
+        if self._control_master_is_alive(socket_path):
+            return "none"
+        if _local_control_bind_is_broken(socket_path):
+            return "retry"
+        return "evict"
+
     def _build_ssh_command(self, extra_args: list | None = None, send_env: Iterable[str] = ()) -> list:
         send_env = tuple(sorted(send_env))
         cmd = ["ssh"]
         if _SSH_MULTIPLEX:
             self._ensure_control_dir()
-            cmd.extend(["-o", f"ControlPath={self._control_socket_for(send_env)}",
+            socket_path = self._control_socket_for(send_env)
+            self._last_control_socket = socket_path
+            cmd.extend(["-o", f"ControlPath={socket_path}",
                         "-o", "ControlMaster=auto", "-o", "ControlPersist=300"])
         cmd.extend(["-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new", "-o", "ConnectTimeout=10"])
         # Names only; values ride the ssh client's own environment (never the remote command text).
@@ -273,8 +371,10 @@ class SSHEnvironment(BaseEnvironment):
 
     def _run_ssh(self, remote_cmd: str, timeout: float) -> subprocess.CompletedProcess:
         """Run one remote shell command over the multiplexed connection, capturing output."""
+        self._last_control_socket = None
         result = run_capture(self._build_ssh_command() + [remote_cmd], timeout=timeout)
-        if _SSH_MULTIPLEX and _is_control_socket_bind_error(result.returncode, result.stderr):
+        socket_path = self._last_control_socket or self.control_socket
+        if self._classify_control_bind_failure(socket_path, result.returncode, result.stderr) == "retry":
             logger.warning("SSH control socket bind failed for %s; reopening control dir and retrying once",
                            self.control_dir)
             self._reopen_control_dir()
@@ -444,14 +544,27 @@ class SSHEnvironment(BaseEnvironment):
             self._sync_manager.sync()  # rate-limited internally
 
     def execute(self, command: str, cwd: str = "", **kwargs) -> dict:
+        self._last_control_socket = None
         result = super().execute(command, cwd=cwd, **kwargs)
-        if not (_SSH_MULTIPLEX and _is_control_socket_bind_error(result.get("returncode"), result.get("output"))):
+        socket_path = self._last_control_socket or self.control_socket
+        action = self._classify_control_bind_failure(
+            socket_path, result.get("returncode"), result.get("output"),
+        )
+        if action == "none":
             return result
+        if action == "evict":
+            detail = (result.get("output") or "").strip()
+            raise EnvironmentConnectionError(
+                f"SSH control socket bind failed: {detail}",
+                retry_hint="SSH control socket state is ambiguous; evicting backend without re-running the command.",
+            )
         logger.warning("SSH control socket bind failed for %s; reopening control dir and retrying once",
                        self.control_dir)
         self._reopen_control_dir()
+        self._last_control_socket = None
         retry = super().execute(command, cwd=cwd, **kwargs)
-        if _is_control_socket_bind_error(retry.get("returncode"), retry.get("output")):
+        retry_socket = self._last_control_socket or self.control_socket
+        if self._classify_control_bind_failure(retry_socket, retry.get("returncode"), retry.get("output")) != "none":
             detail = (retry.get("output") or "").strip()
             raise EnvironmentConnectionError(
                 f"SSH control socket bind failed: {detail}",
