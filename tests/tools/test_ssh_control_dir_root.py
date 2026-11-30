@@ -214,8 +214,9 @@ def test_xdg_runtime_dir_inside_scratch_is_skipped(monkeypatch, short_root):
 
 
 @pytest.mark.platforms("posix")
-def test_execute_self_heals_once_on_control_socket_bind_error_and_evicts_if_persistent(monkeypatch, short_root):
+def test_execute_and_run_ssh_rebuild_and_evict_without_replay_on_bind_error(monkeypatch, short_root):
     import shutil
+    import subprocess
     from tools.environments.base import BaseEnvironment
 
     monkeypatch.setattr(ssh_env.shutil, "which", lambda _name: "/usr/bin/ssh")
@@ -223,7 +224,7 @@ def test_execute_self_heals_once_on_control_socket_bind_error_and_evicts_if_pers
     monkeypatch.setattr(ssh_env.SSHEnvironment, "_detect_remote_home", lambda self: "/root")
     monkeypatch.setattr(ssh_env.SSHEnvironment, "init_session", lambda self: None)
 
-    explicit = short_root / "ctrl-retry"
+    explicit = short_root / "ctrl-evict"
     monkeypatch.setenv("HERMES_SSH_CONTROL_DIR", str(explicit))
     env = ssh_env.SSHEnvironment(host="127.0.0.1", user="root", sync_files=False)
     bind_err = (
@@ -231,42 +232,35 @@ def test_execute_self_heals_once_on_control_socket_bind_error_and_evicts_if_pers
         "No such file or directory\r\n"
     )
 
-    # Case 1: confirmed local bind failure (control_dir missing, master not alive) retries once and succeeds.
+    # Case 1: dead master + missing control dir -> NO replay (runs ONCE), rebuilds dir, raises EnvironmentConnectionError.
     shutil.rmtree(explicit)
-    outcomes = iter([
-        {"output": bind_err, "returncode": 255},
-        {"output": "recovered-ok\n", "returncode": 0},
-    ])
-    reopen_calls = []
-    monkeypatch.setattr(BaseEnvironment, "execute", lambda self, *a, **k: next(outcomes))
-    orig_reopen = env._reopen_control_dir
-    monkeypatch.setattr(env, "_reopen_control_dir", lambda: (reopen_calls.append(1), orig_reopen())[1])
-
-    res = env.execute("echo recovered-ok")
-    assert res == {"output": "recovered-ok\n", "returncode": 0}
-    assert len(reopen_calls) == 1
+    exec_calls = []
+    def _fail_once(self, *a, **k):
+        exec_calls.append(1)
+        return {"output": bind_err, "returncode": 255}
+    monkeypatch.setattr(BaseEnvironment, "execute", _fail_once)
+    with pytest.raises(EnvironmentConnectionError, match="SSH control socket bind failed"):
+        env.execute("echo write-once")
+    assert len(exec_calls) == 1
     assert explicit.is_dir()
 
-    # Case 2: persistent local bind failure raises EnvironmentConnectionError so callers evict the backend.
-    monkeypatch.setattr(ssh_env, "_local_control_bind_is_broken", lambda _sock: True)
-    monkeypatch.setattr(
-        BaseEnvironment, "execute",
-        lambda self, *a, **k: {
-            "output": f"unix_listener: cannot bind to path {self.control_socket}.abc123: No such file or directory\r\n",
-            "returncode": 255,
-        },
-    )
+    # Next call succeeds after control dir was rebuilt.
+    monkeypatch.setattr(BaseEnvironment, "execute", lambda self, *a, **k: {"output": "next-ok\n", "returncode": 0})
+    assert env.execute("echo next-ok") == {"output": "next-ok\n", "returncode": 0}
+
+    # Case 2: _run_ssh behaves consistently (NO replay, rebuilds dir, raises EnvironmentConnectionError).
+    shutil.rmtree(explicit)
+    run_calls = []
+    def _fake_run_capture(cmd, timeout=10):
+        run_calls.append(cmd)
+        return subprocess.CompletedProcess(cmd, 255, stdout="", stderr=bind_err)
+    monkeypatch.setattr(ssh_env, "run_capture", _fake_run_capture)
     with pytest.raises(EnvironmentConnectionError, match="SSH control socket bind failed"):
-        env.execute("echo still-broken")
+        env._run_ssh("echo probe", timeout=5)
+    assert len(run_calls) == 1
+    assert explicit.is_dir()
 
-    # Recompute bind_err for env's current control_socket (reopen may have switched dirs above).
-    bind_err = (
-        f"unix_listener: cannot bind to path {env.control_socket}.abc123: "
-        "No such file or directory\r\n"
-    )
-
-    # Case 3: master is alive when remote prints identical unix_listener text + exits 255 -> NO retry, NO eviction.
-    monkeypatch.setattr(ssh_env, "_local_control_bind_is_broken", lambda _sock: False)
+    # Case 3: live ControlMaster + identical unix_listener text + exit 255 -> NO replay, NO eviction.
     monkeypatch.setattr(env, "_control_master_is_alive", lambda _sock: True)
     spoof_calls = []
     def _spoof_alive(self, *a, **k):
@@ -277,36 +271,23 @@ def test_execute_self_heals_once_on_control_socket_bind_error_and_evicts_if_pers
     assert spoof_res["returncode"] == 255
     assert len(spoof_calls) == 1
 
-    # Case 4: ambiguous (master not alive, matching ControlPath text, but local dir is bindable) -> NO retry, evict only.
+    # Case 4: prefix collision / nested path / unrelated path / text elsewhere on line do NOT match.
     monkeypatch.setattr(env, "_control_master_is_alive", lambda _sock: False)
-    ambiguous_calls = []
-    def _ambiguous(self, *a, **k):
-        ambiguous_calls.append(1)
-        return {"output": bind_err, "returncode": 255}
-    monkeypatch.setattr(BaseEnvironment, "execute", _ambiguous)
-    with pytest.raises(EnvironmentConnectionError, match="SSH control socket bind failed"):
-        env.execute("echo ambiguous")
-    assert len(ambiguous_calls) == 1
-
-    # Case 5: remote prints unix_listener for an unrelated socket path + exits 255 -> NO retry, NO eviction.
-    other_calls = []
-    def _other_sock(self, *a, **k):
-        other_calls.append(1)
-        return {"output": "unix_listener: cannot bind to path /other/host.sock.abc: No such file\n", "returncode": 255}
-    monkeypatch.setattr(BaseEnvironment, "execute", _other_sock)
-    other_res = env.execute("ssh nested")
-    assert other_res["returncode"] == 255
-    assert len(other_calls) == 1
-
-    # Case 6: ordinary remote command exit 255 does NOT retry or raise.
-    calls = []
-    def _normal_255(self, *a, **k):
-        calls.append(1)
-        return {"output": "remote command exited 255\n", "returncode": 255}
-    monkeypatch.setattr(BaseEnvironment, "execute", _normal_255)
-    normal = env.execute("exit 255")
-    assert normal["returncode"] == 255
-    assert len(calls) == 1
+    for fake_out in (
+        f"unix_listener: cannot bind to path {env.control_socket}2.abc: No such file\n",
+        f"unix_listener: cannot bind to path {env.control_socket}.abc/nested: No such file\n",
+        f"unix_listener: cannot bind to path /other/host.sock.abc: {env.control_socket}\n",
+        "unix_listener: cannot bind to path /other/host.sock.abc: No such file\n",
+        "remote command exited 255\n",
+    ):
+        calls = []
+        def _non_match(self, *a, _out=fake_out, **k):
+            calls.append(1)
+            return {"output": _out, "returncode": 255}
+        monkeypatch.setattr(BaseEnvironment, "execute", _non_match)
+        res = env.execute("exit 255")
+        assert res["returncode"] == 255
+        assert len(calls) == 1
 
 
 @pytest.mark.platforms("posix")
@@ -356,7 +337,7 @@ def test_real_ssh_remote_unix_listener_output_255_runs_once_without_eviction(mon
     marker = short_root / "write-counter.txt"
     try:
         # Remote write command prints the exact ControlPath bind diagnostic and exits 255.
-        # It must execute exactly ONCE and must NOT raise EnvironmentConnectionError.
+        # ControlMaster stays alive -> executes ONCE, returns 255 without eviction.
         cmd = (
             f"echo run >> {marker}; "
             f"echo 'unix_listener: cannot bind to path {env.control_socket}.deadbeef01234567: No such file or directory' >&2; "
@@ -380,5 +361,41 @@ def test_real_ssh_remote_unix_listener_output_255_runs_once_without_eviction(mon
         # Backend remains healthy afterward.
         follow_up = env.execute("printf still-healthy")
         assert follow_up["returncode"] == 0 and "still-healthy" in follow_up["output"]
+    finally:
+        env.cleanup()
+
+
+@pytest.mark.platforms("posix")
+def test_real_ssh_remote_write_then_delete_control_dir_never_replays_and_next_call_succeeds(monkeypatch, short_root):
+    host = os.getenv("HERMES_TEST_SSH_HOST")
+    user = os.getenv("HERMES_TEST_SSH_USER")
+    if not host or not user:
+        pytest.skip("requires the disposable sshd from scripts/ci/start_test_sshd.sh")
+    explicit = short_root / "live-del-after-write"
+    monkeypatch.setenv("HERMES_SSH_CONTROL_DIR", str(explicit))
+    env = ssh_env.SSHEnvironment(
+        host=host, user=user, port=int(os.getenv("HERMES_TEST_SSH_PORT", "22")),
+        key_path=os.getenv("HERMES_TEST_SSH_KEY", ""), sync_files=False,
+    )
+    marker = short_root / "write-then-del-counter.txt"
+    try:
+        # Remote write completes, deletes the local control dir (so master check fails after return),
+        # prints the exact ControlPath bind diagnostic, and exits 255.
+        # Must NEVER replay the write; must rebuild control dir and raise EnvironmentConnectionError;
+        # the next call must succeed.
+        cmd = (
+            f"echo run >> {marker}; "
+            f"rm -rf {explicit}; "
+            f"echo 'unix_listener: cannot bind to path {env.control_socket}.deadbeef01234567: No such file or directory' >&2; "
+            "exit 255"
+        )
+        with pytest.raises(EnvironmentConnectionError, match="SSH control socket bind failed"):
+            env.execute(cmd)
+        assert marker.read_text().splitlines() == ["run"]
+        assert explicit.is_dir()
+
+        # Next call (reusing rebuilt dir or after caller re-instantiates) succeeds cleanly.
+        recovered = env.execute("printf next-call-ok")
+        assert recovered["returncode"] == 0 and "next-call-ok" in recovered["output"]
     finally:
         env.cleanup()

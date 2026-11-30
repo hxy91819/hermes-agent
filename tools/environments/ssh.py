@@ -4,12 +4,13 @@ import contextlib
 import hashlib
 import logging
 import os
+import re
 import shlex
 import shutil
-import socket
 import stat
 import subprocess
 import tempfile
+import threading
 from pathlib import Path
 from typing import Iterable
 
@@ -35,7 +36,7 @@ _SSH_MULTIPLEX = os.name != "nt"
 _CONTROL_DIR_MAX_BYTES = 103 - 22 - 17
 _CONTROL_DIR_ENV = "HERMES_SSH_CONTROL_DIR"
 _CONTROL_FALLBACK_ROOT = Path("/tmp")  # no-tmp: ok — short per-uid AF_UNIX fallback
-_SSH_CONTROL_BIND_ERROR = "unix_listener: cannot bind to path"
+_SSH_CONTROL_BIND_RE = re.compile(r"unix_listener:\s+cannot bind to path\s+(.+?):\s")
 
 # Module-level binding: tests patch ``ssh._load_hermes_env_vars`` to fake the .env file.
 _load_hermes_env_vars = load_hermes_env_vars
@@ -107,54 +108,21 @@ def _is_control_socket_bind_error(
     output: str | None,
     socket_path: Path | None = None,
 ) -> bool:
-    """True when OpenSSH exited 255 with a ControlMaster unix_listener bind diagnostic."""
+    """True when OpenSSH exited 255 with a unix_listener bind error matching *socket_path*."""
     if returncode != 255 or not output:
         return False
     target = os.fspath(socket_path) if socket_path is not None else None
     for line in output.splitlines():
-        if _SSH_CONTROL_BIND_ERROR not in line:
+        match = _SSH_CONTROL_BIND_RE.search(line)
+        if not match:
             continue
-        if target is None or target in line:
+        if target is None:
             return True
-    return False
-
-
-def _local_control_bind_is_broken(socket_path: Path) -> bool:
-    """Return True only when local OS checks prove OpenSSH could not bind *socket_path*.
-
-    Called only on the rare ``returncode == 255`` + ``unix_listener`` path when the
-    ControlMaster is not alive, so we never re-run a remote command unless local binding
-    is provably broken (missing/unwritable/symlinked dir, path budget, or failed bind).
-    """
-    control_dir = socket_path.parent
-    try:
-        st = control_dir.lstat()
-    except OSError:
-        return True
-    euid = os.geteuid()  # windows-footgun: ok — POSIX only (_SSH_MULTIPLEX)
-    if not stat.S_ISDIR(st.st_mode) or st.st_uid != euid or (st.st_mode & 0o077):
-        return True
-    if len(os.fsencode(control_dir)) > _CONTROL_DIR_MAX_BYTES:
-        return True
-    try:
-        sock_st = socket_path.lstat()
-    except FileNotFoundError:
-        pass
-    except OSError:
-        return True
-    else:
-        if not stat.S_ISSOCK(sock_st.st_mode):
+        bound_path = match.group(1).strip().strip('"')
+        if bound_path == target or (
+            bound_path.startswith(target + ".") and "/" not in bound_path[len(target) + 1:]
+        ):
             return True
-    probe = Path(f"{socket_path}.{os.urandom(8).hex()}")
-    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    try:
-        sock.bind(os.fspath(probe))
-    except OSError:
-        return True
-    finally:
-        sock.close()
-        with contextlib.suppress(OSError):
-            probe.unlink()
     return False
 
 
@@ -238,6 +206,7 @@ class SSHEnvironment(BaseEnvironment):
         _socket_id = hashlib.sha256(socket_key.encode()).hexdigest()[:16]
         self._socket_id = _socket_id
         self.control_socket = self.control_dir / f"{_socket_id}.sock"
+        self._thread_local = threading.local()
         _ensure_ssh_available()
         self._establish_connection()
         if probe_only:
@@ -329,28 +298,40 @@ class SSHEnvironment(BaseEnvironment):
             return False
         return res.returncode == 0
 
-    def _classify_control_bind_failure(
+    def _call_state(self) -> threading.local:
+        state = getattr(self, "_thread_local", None)
+        if state is None:
+            state = threading.local()
+            self._thread_local = state
+        return state
+
+    def _handle_control_bind_failure(
         self,
         socket_path: Path,
         returncode: int | None,
         output: str | None,
-    ) -> str:
-        """Classify a potential ControlMaster bind error as ``none``, ``retry``, or ``evict``.
+    ) -> None:
+        """Rebuild control dir and raise EnvironmentConnectionError on dead-master bind failure.
 
-        - ``none``: not a bind error for our ControlPath, OR our ControlMaster is alive (so the
-          remote command itself exited 255 and printed matching text — never retry or evict).
-        - ``retry``: our ControlMaster is not alive AND local OS checks prove binding
-          *socket_path* fails right now (remote command could not have started).
-        - ``evict``: our ControlMaster is not alive and output matched our ControlPath bind
-          error, but local binding looks healthy — remote command may have run, so do NOT retry.
+        Never silently replays the remote command: a post-return probe cannot prove the remote
+        command did not already execute before the control dir or master disappeared. If the
+        ControlMaster at *socket_path* is still alive, the remote command itself exited 255 and
+        we return its result untouched without eviction.
         """
         if not (_SSH_MULTIPLEX and _is_control_socket_bind_error(returncode, output, socket_path)):
-            return "none"
+            return
         if self._control_master_is_alive(socket_path):
-            return "none"
-        if _local_control_bind_is_broken(socket_path):
-            return "retry"
-        return "evict"
+            return
+        logger.warning(
+            "SSH control socket bind failed for %s; reopening control dir and evicting backend without replay",
+            self.control_dir,
+        )
+        self._reopen_control_dir()
+        detail = (output or "").strip()
+        raise EnvironmentConnectionError(
+            f"SSH control socket bind failed: {detail}",
+            retry_hint="SSH control socket directory was rebuilt and the stale backend will be evicted — retry the command.",
+        )
 
     def _build_ssh_command(self, extra_args: list | None = None, send_env: Iterable[str] = ()) -> list:
         send_env = tuple(sorted(send_env))
@@ -358,7 +339,7 @@ class SSHEnvironment(BaseEnvironment):
         if _SSH_MULTIPLEX:
             self._ensure_control_dir()
             socket_path = self._control_socket_for(send_env)
-            self._last_control_socket = socket_path
+            self._call_state().last_control_socket = socket_path
             cmd.extend(["-o", f"ControlPath={socket_path}",
                         "-o", "ControlMaster=auto", "-o", "ControlPersist=300"])
         cmd.extend(["-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new", "-o", "ConnectTimeout=10"])
@@ -371,14 +352,11 @@ class SSHEnvironment(BaseEnvironment):
 
     def _run_ssh(self, remote_cmd: str, timeout: float) -> subprocess.CompletedProcess:
         """Run one remote shell command over the multiplexed connection, capturing output."""
-        self._last_control_socket = None
+        call_state = self._call_state()
+        call_state.last_control_socket = None
         result = run_capture(self._build_ssh_command() + [remote_cmd], timeout=timeout)
-        socket_path = self._last_control_socket or self.control_socket
-        if self._classify_control_bind_failure(socket_path, result.returncode, result.stderr) == "retry":
-            logger.warning("SSH control socket bind failed for %s; reopening control dir and retrying once",
-                           self.control_dir)
-            self._reopen_control_dir()
-            result = run_capture(self._build_ssh_command() + [remote_cmd], timeout=timeout)
+        socket_path = call_state.last_control_socket or self.control_socket
+        self._handle_control_bind_failure(socket_path, result.returncode, result.stderr)
         return result
 
     def _run_ssh_checked(self, remote_cmd: str, timeout: float, reason: str, subject: str) -> None:
@@ -544,33 +522,14 @@ class SSHEnvironment(BaseEnvironment):
             self._sync_manager.sync()  # rate-limited internally
 
     def execute(self, command: str, cwd: str = "", **kwargs) -> dict:
-        self._last_control_socket = None
+        call_state = self._call_state()
+        call_state.last_control_socket = None
         result = super().execute(command, cwd=cwd, **kwargs)
-        socket_path = self._last_control_socket or self.control_socket
-        action = self._classify_control_bind_failure(
+        socket_path = call_state.last_control_socket or self.control_socket
+        self._handle_control_bind_failure(
             socket_path, result.get("returncode"), result.get("output"),
         )
-        if action == "none":
-            return result
-        if action == "evict":
-            detail = (result.get("output") or "").strip()
-            raise EnvironmentConnectionError(
-                f"SSH control socket bind failed: {detail}",
-                retry_hint="SSH control socket state is ambiguous; evicting backend without re-running the command.",
-            )
-        logger.warning("SSH control socket bind failed for %s; reopening control dir and retrying once",
-                       self.control_dir)
-        self._reopen_control_dir()
-        self._last_control_socket = None
-        retry = super().execute(command, cwd=cwd, **kwargs)
-        retry_socket = self._last_control_socket or self.control_socket
-        if self._classify_control_bind_failure(retry_socket, retry.get("returncode"), retry.get("output")) != "none":
-            detail = (retry.get("output") or "").strip()
-            raise EnvironmentConnectionError(
-                f"SSH control socket bind failed: {detail}",
-                retry_hint="SSH control socket directory could not be bound; the stale backend will be evicted — retry the command.",
-            )
-        return retry
+        return result
 
     def _run_bash(self, cmd_string: str, *, login: bool = False, timeout: int = 120,
                   stdin_data: str | None = None) -> subprocess.Popen:
