@@ -3,3 +3,4 @@ base v0.22.5
 fork-v0.22.5-20261111.1 fork-only # retained runtime ports plus final-response MEDIA; opt-in candidate
 fork-v0.22.5-20261130.1 fork-only # keep SSH ControlMaster socket dir out of auto-pruned scratch and self-heal on bind failure
 fork-v0.22.5-20261130.2 fork-only # harden SSH bind-failure retry gating, XDG scratch skip, and hermes-ssh-<uid> prune protection
+fork-v0.22.5-20261130.3 fork-only # remove SSH bind-failure command replay (rebuild+evict only) and isolate per-call ControlPath tracking
