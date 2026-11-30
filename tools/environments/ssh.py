@@ -12,7 +12,8 @@ import tempfile
 from pathlib import Path
 from typing import Iterable
 
-from hermes_constants import get_hermes_home, set_hermes_home_override, reset_hermes_home_override
+from hermes_constants import (
+    SCRATCH_DIR_MARKER_ENV, get_hermes_home, set_hermes_home_override, reset_hermes_home_override)
 from tools.credential_files import ssh_profile_sync_base
 
 from tools.environments.base import BaseEnvironment, EnvironmentConnectionError
@@ -31,7 +32,9 @@ _SSH_MULTIPLEX = os.name != "nt"
 
 # 103 usable bytes on macOS, less /<16 hex>.sock and OpenSSH's .<16 random> listener suffix.
 _CONTROL_DIR_MAX_BYTES = 103 - 22 - 17
+_CONTROL_DIR_ENV = "HERMES_SSH_CONTROL_DIR"
 _CONTROL_FALLBACK_ROOT = Path("/tmp")  # no-tmp: ok — short per-uid AF_UNIX fallback
+_SSH_CONTROL_BIND_ERROR = "unix_listener: cannot bind to path"
 
 # Module-level binding: tests patch ``ssh._load_hermes_env_vars`` to fake the .env file.
 _load_hermes_env_vars = load_hermes_env_vars
@@ -68,30 +71,77 @@ def _ensure_owned_dir(path: Path) -> Path:
     return path
 
 
-def _open_control_dir() -> Path:
+def _is_scratch_dir(path: Path) -> bool:
+    """True when *path* sits inside Hermes' auto-pruned cache/scratch directory."""
+    roots: list[Path] = []
+    marker = os.environ.get(SCRATCH_DIR_MARKER_ENV, "").strip()
+    if marker:
+        roots.append(Path(marker))
+    with contextlib.suppress(RuntimeError, OSError):
+        roots.append(get_hermes_home() / "cache" / "scratch")
+    if not roots:
+        return False
+    try:
+        resolved = path.resolve()
+    except OSError:
+        resolved = None
+    norm_path = os.path.normpath(os.fspath(path))
+    for root in roots:
+        if resolved is not None:
+            try:
+                resolved_root = root.resolve()
+                if resolved == resolved_root or resolved_root in resolved.parents:
+                    return True
+                continue
+            except OSError:
+                pass
+        norm_root = os.path.normpath(os.fspath(root))
+        if norm_path == norm_root or norm_path.startswith(norm_root + os.sep):
+            return True
+    return False
+
+
+def _is_control_socket_bind_error(returncode: int | None, output: str | None) -> bool:
+    """True when OpenSSH exited 255 because binding its ControlMaster Unix listener failed."""
+    return returncode == 255 and _SSH_CONTROL_BIND_ERROR in (output or "")
+
+
+def _open_control_dir(*, exclude: Iterable[Path] = ()) -> Path:
     """Short, per-user directory for ControlMaster sockets (#133436).
 
     A named profile re-homes the scratch TMPDIR to ``~/.hermes/profiles/<name>/cache/scratch``,
-    which blows the AF_UNIX ``sun_path`` cap (108 bytes Linux / 104 macOS) once
+    which both blows the AF_UNIX ``sun_path`` cap (108 bytes Linux / 104 macOS) once
     ``hermes-ssh/`` + the 16-hex socket name + OpenSSH's 17-byte ControlMaster suffix are
-    appended. Try XDG_RUNTIME_DIR, scratch, then a per-uid /tmp directory. Every
-    candidate must fit the complete listener path in bytes and be owned by this uid.
-    Never adopt a shared /tmp/hermes-ssh directory another uid could pre-create."""
+    appended AND is periodically pruned after 24h idle. Prefer an explicit
+    ``HERMES_SSH_CONTROL_DIR``, then ``XDG_RUNTIME_DIR``, then a non-scratch ``TMPDIR``,
+    then a per-uid /tmp directory. Every candidate must fit the complete listener path in
+    bytes and be owned by this uid. Never adopt a shared /tmp/hermes-ssh directory another
+    uid could pre-create."""
     # No ControlMaster/AF_UNIX on Windows; %TEMP% is already per-user.
     if os.name == "nt":
         control_dir = Path(tempfile.gettempdir()) / "hermes-ssh"
         control_dir.mkdir(parents=True, exist_ok=True)
         return control_dir
     euid = os.geteuid()  # windows-footgun: ok — Windows returns above
+    excluded = {os.path.normpath(os.fspath(p)) for p in exclude}
     candidates: list[Path] = []
+    explicit = os.environ.get(_CONTROL_DIR_ENV, "").strip()
+    if explicit:
+        explicit_path = Path(explicit)
+        if explicit_path.is_absolute() and not _is_scratch_dir(explicit_path):
+            candidates.append(explicit_path)
     xdg = os.environ.get("XDG_RUNTIME_DIR", "").strip()
     if xdg and Path(xdg).is_absolute():
         candidates.append(Path(xdg) / "hermes-ssh")
-    candidates.append(Path(tempfile.gettempdir()) / "hermes-ssh")
+    temp_root = Path(tempfile.gettempdir())
+    if not _is_scratch_dir(temp_root):
+        candidates.append(temp_root / "hermes-ssh")
     candidates.append(_CONTROL_FALLBACK_ROOT / f"hermes-ssh-{euid}")
 
     failure: OSError | None = None
     for control_dir in candidates:
+        if os.path.normpath(os.fspath(control_dir)) in excluded:
+            continue
         if not control_dir.is_absolute() or len(os.fsencode(control_dir)) > _CONTROL_DIR_MAX_BYTES:
             continue
         try:
@@ -100,7 +150,7 @@ def _open_control_dir() -> Path:
             failure = exc
     raise EnvironmentConnectionError(
         f"No usable SSH control-socket directory: {failure or 'all paths exceed the socket limit'}",
-        retry_hint="Provide a short, writable XDG_RUNTIME_DIR or temporary directory, then retry.",
+        retry_hint="Provide a short, writable HERMES_SSH_CONTROL_DIR, XDG_RUNTIME_DIR, or temporary directory, then retry.",
     ) from failure
 
 
@@ -132,6 +182,7 @@ class SSHEnvironment(BaseEnvironment):
         if probe_only:
             socket_key = f"{socket_key}:probe:{self._session_id}"
         _socket_id = hashlib.sha256(socket_key.encode()).hexdigest()[:16]
+        self._socket_id = _socket_id
         self.control_socket = self.control_dir / f"{_socket_id}.sock"
         _ensure_ssh_available()
         self._establish_connection()
@@ -177,10 +228,39 @@ class SSHEnvironment(BaseEnvironment):
         flags = [port_flag, str(self.port)] if self.port != 22 else []
         return flags + (["-i", self.key_path] if self.key_path else [])
 
+    def _set_control_dir(self, control_dir: Path) -> Path:
+        self.control_dir = control_dir
+        socket_id = getattr(self, "_socket_id", None) or Path(self.control_socket).stem
+        self.control_socket = control_dir / f"{socket_id}.sock"
+        return control_dir
+
+    def _ensure_control_dir(self) -> Path:
+        """Ensure the ControlMaster socket directory exists before spawning ssh/scp."""
+        if not _SSH_MULTIPLEX:
+            return self.control_dir
+        try:
+            return _ensure_owned_dir(self.control_dir)
+        except OSError:
+            return self._set_control_dir(_open_control_dir())
+
+    def _reopen_control_dir(self) -> Path:
+        """Recreate or switch the ControlMaster directory after a listener bind failure."""
+        if not _SSH_MULTIPLEX:
+            return self.control_dir
+        current = Path(self.control_dir)
+        existed = current.exists()
+        if not existed and not _is_scratch_dir(current):
+            with contextlib.suppress(OSError):
+                return _ensure_owned_dir(current)
+        with contextlib.suppress(EnvironmentConnectionError):
+            return self._set_control_dir(_open_control_dir(exclude=(current,) if existed else ()))
+        return self._ensure_control_dir()
+
     def _build_ssh_command(self, extra_args: list | None = None, send_env: Iterable[str] = ()) -> list:
         send_env = tuple(sorted(send_env))
         cmd = ["ssh"]
         if _SSH_MULTIPLEX:
+            self._ensure_control_dir()
             cmd.extend(["-o", f"ControlPath={self._control_socket_for(send_env)}",
                         "-o", "ControlMaster=auto", "-o", "ControlPersist=300"])
         cmd.extend(["-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new", "-o", "ConnectTimeout=10"])
@@ -193,7 +273,13 @@ class SSHEnvironment(BaseEnvironment):
 
     def _run_ssh(self, remote_cmd: str, timeout: float) -> subprocess.CompletedProcess:
         """Run one remote shell command over the multiplexed connection, capturing output."""
-        return run_capture(self._build_ssh_command() + [remote_cmd], timeout=timeout)
+        result = run_capture(self._build_ssh_command() + [remote_cmd], timeout=timeout)
+        if _SSH_MULTIPLEX and _is_control_socket_bind_error(result.returncode, result.stderr):
+            logger.warning("SSH control socket bind failed for %s; reopening control dir and retrying once",
+                           self.control_dir)
+            self._reopen_control_dir()
+            result = run_capture(self._build_ssh_command() + [remote_cmd], timeout=timeout)
+        return result
 
     def _run_ssh_checked(self, remote_cmd: str, timeout: float, reason: str, subject: str) -> None:
         result = self._run_ssh(remote_cmd, timeout=timeout)
@@ -249,6 +335,8 @@ class SSHEnvironment(BaseEnvironment):
     def _scp_upload(self, host_path: str, remote_path: str) -> None:
         """Upload a single file via scp over ControlMaster."""
         self._run_ssh(f"mkdir -p {shlex.quote(str(Path(remote_path).parent))}", timeout=10)
+        if _SSH_MULTIPLEX:
+            self._ensure_control_dir()
         scp_cmd = ["scp"] + (["-o", f"ControlPath={self.control_socket}"] if _SSH_MULTIPLEX else [])
         scp_cmd += self._target_flags("-P") + [host_path, f"{self.user}@{self.host}:{remote_path}"]
         result = run_capture(scp_cmd, timeout=30)
@@ -354,6 +442,22 @@ class SSHEnvironment(BaseEnvironment):
     def _before_execute(self) -> None:
         if self._sync_manager is not None:
             self._sync_manager.sync()  # rate-limited internally
+
+    def execute(self, command: str, cwd: str = "", **kwargs) -> dict:
+        result = super().execute(command, cwd=cwd, **kwargs)
+        if not (_SSH_MULTIPLEX and _is_control_socket_bind_error(result.get("returncode"), result.get("output"))):
+            return result
+        logger.warning("SSH control socket bind failed for %s; reopening control dir and retrying once",
+                       self.control_dir)
+        self._reopen_control_dir()
+        retry = super().execute(command, cwd=cwd, **kwargs)
+        if _is_control_socket_bind_error(retry.get("returncode"), retry.get("output")):
+            detail = (retry.get("output") or "").strip()
+            raise EnvironmentConnectionError(
+                f"SSH control socket bind failed: {detail}",
+                retry_hint="SSH control socket directory could not be bound; the stale backend will be evicted — retry the command.",
+            )
+        return retry
 
     def _run_bash(self, cmd_string: str, *, login: bool = False, timeout: int = 120,
                   stdin_data: str | None = None) -> subprocess.Popen:

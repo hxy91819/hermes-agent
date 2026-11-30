@@ -823,6 +823,7 @@ SCRATCH_TMP_ENV_VARS = ("TMPDIR", "TMP", "TEMP")
 SCRATCH_DIR_MARKER_ENV = "HERMES_SCRATCH_DIR"
 SCRATCH_MAX_IDLE_HOURS = 24
 _SCRATCH_PRUNE_STAMP = ".last_prune"
+_SCRATCH_PRUNE_PROTECTED = frozenset({_SCRATCH_PRUNE_STAMP, "hermes-ssh"})
 _SCRATCH_PRUNE_INTERVAL_SECONDS = 3600
 _scratch_pruned_once = False
 
@@ -1005,7 +1006,7 @@ def prune_scratch_dir(scratch: Path | None = None, max_idle_hours: float = SCRAT
 
     root = scratch if scratch is not None else get_scratch_dir(prune=False)
     log_file = root.parent.parent / "logs" / "scratch-prune.log"
-    return prune_idle_entries(root, max_idle_hours, frozenset({_SCRATCH_PRUNE_STAMP}), log_file)
+    return prune_idle_entries(root, max_idle_hours, _SCRATCH_PRUNE_PROTECTED, log_file)
 
 
 def _prune_scratch_dir_once(scratch: Path) -> None:

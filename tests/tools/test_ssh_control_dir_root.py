@@ -22,6 +22,8 @@ def short_root(monkeypatch):
     with tempfile.TemporaryDirectory(prefix="hssh-", dir=socket_safe_tmpdir()) as root:
         root = Path(root)
         monkeypatch.setattr(ssh_env, "_CONTROL_FALLBACK_ROOT", root, raising=False)
+        monkeypatch.delenv("HERMES_SSH_CONTROL_DIR", raising=False)
+        monkeypatch.delenv("HERMES_SCRATCH_DIR", raising=False)
         monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
         yield root
 
@@ -112,3 +114,163 @@ def test_real_ssh_with_short_and_long_temp_roots(monkeypatch, tmp_path, short_ro
     finally:
         env.cleanup()
     assert not env.control_socket.exists()
+
+
+@pytest.mark.platforms("posix")
+def test_explicit_control_dir_env_wins_over_xdg_and_temp(monkeypatch, short_root):
+    explicit = short_root / "ssh-ctrl"
+    xdg = short_root / "xdg"
+    xdg.mkdir()
+    monkeypatch.setenv("HERMES_SSH_CONTROL_DIR", str(explicit))
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(xdg))
+    monkeypatch.setattr(ssh_env.tempfile, "gettempdir", lambda: str(short_root))
+
+    chosen = ssh_env._open_control_dir()
+    assert chosen == explicit
+    assert stat.S_IMODE(chosen.stat().st_mode) == 0o700
+
+
+@pytest.mark.platforms("posix")
+def test_scratch_tmpdir_is_skipped_in_favor_of_per_uid_fallback(monkeypatch, short_root):
+    scratch = short_root / "scratch"
+    scratch.mkdir()
+    monkeypatch.setenv("HERMES_SCRATCH_DIR", str(scratch))
+    monkeypatch.setattr(ssh_env.tempfile, "gettempdir", lambda: str(scratch))
+
+    chosen = ssh_env._open_control_dir()
+    assert chosen == short_root / f"hermes-ssh-{os.geteuid()}"
+    assert not (scratch / "hermes-ssh").exists()
+
+
+@pytest.mark.platforms("posix")
+def test_explicit_control_dir_inside_scratch_is_rejected(monkeypatch, short_root):
+    scratch = short_root / "scratch"
+    scratch.mkdir()
+    monkeypatch.setenv("HERMES_SCRATCH_DIR", str(scratch))
+    monkeypatch.setenv("HERMES_SSH_CONTROL_DIR", str(scratch / "ssh-ctrl"))
+    monkeypatch.setattr(ssh_env.tempfile, "gettempdir", lambda: str(scratch))
+
+    chosen = ssh_env._open_control_dir()
+    assert chosen == short_root / f"hermes-ssh-{os.geteuid()}"
+
+
+@pytest.mark.platforms("posix")
+def test_removed_control_dir_is_recreated_before_ssh_and_scp(monkeypatch, short_root):
+    import shutil
+    import subprocess
+    from unittest.mock import MagicMock
+
+    explicit = short_root / "ctrl"
+    monkeypatch.setenv("HERMES_SSH_CONTROL_DIR", str(explicit))
+    monkeypatch.setattr(ssh_env.shutil, "which", lambda _name: "/usr/bin/ssh")
+    monkeypatch.setattr(ssh_env.SSHEnvironment, "_establish_connection", lambda self: None)
+    monkeypatch.setattr(ssh_env.SSHEnvironment, "_detect_remote_home", lambda self: "/root")
+    monkeypatch.setattr(ssh_env.SSHEnvironment, "init_session", lambda self: None)
+
+    env = ssh_env.SSHEnvironment(host="127.0.0.1", user="root", sync_files=False)
+    assert env.control_dir == explicit and explicit.is_dir()
+
+    # Simulate external deletion of the control directory while the env stays cached.
+    shutil.rmtree(explicit)
+    assert not explicit.exists()
+
+    cmd = env._build_ssh_command()
+    assert explicit.is_dir()
+    assert stat.S_IMODE(explicit.stat().st_mode) == 0o700
+    assert f"ControlPath={env.control_socket}" in cmd
+
+    # If the original parent itself becomes unusable, fall back to a fresh control dir.
+    shutil.rmtree(explicit)
+    explicit.write_text("squatted")
+    monkeypatch.delenv("HERMES_SSH_CONTROL_DIR", raising=False)
+    monkeypatch.setattr(ssh_env.tempfile, "gettempdir", lambda: str(short_root / "missing-parent" / "nope"))
+    env._build_ssh_command()
+    assert env.control_dir == short_root / f"hermes-ssh-{os.geteuid()}"
+    assert env.control_socket.parent == env.control_dir
+    assert env.control_dir.is_dir()
+
+    # Also verify _scp_upload ensures the directory exists after removal.
+    shutil.rmtree(env.control_dir)
+    monkeypatch.setattr(ssh_env, "run_capture", lambda *a, **k: subprocess.CompletedProcess([], 0, "", ""))
+    env._scp_upload("/tmp/a", "/root/a")
+    assert env.control_dir.is_dir()
+
+
+@pytest.mark.platforms("posix")
+def test_execute_self_heals_once_on_control_socket_bind_error_and_evicts_if_persistent(monkeypatch, short_root):
+    from tools.environments.base import BaseEnvironment
+
+    monkeypatch.setattr(ssh_env.shutil, "which", lambda _name: "/usr/bin/ssh")
+    monkeypatch.setattr(ssh_env.SSHEnvironment, "_establish_connection", lambda self: None)
+    monkeypatch.setattr(ssh_env.SSHEnvironment, "_detect_remote_home", lambda self: "/root")
+    monkeypatch.setattr(ssh_env.SSHEnvironment, "init_session", lambda self: None)
+
+    env = ssh_env.SSHEnvironment(host="127.0.0.1", user="root", sync_files=False)
+    bind_err = (
+        f"unix_listener: cannot bind to path {env.control_socket}.abc123: "
+        "No such file or directory\r\n"
+    )
+
+    # Case 1: transient bind error succeeds on the automatic single retry.
+    outcomes = iter([
+        {"output": bind_err, "returncode": 255},
+        {"output": "recovered-ok\n", "returncode": 0},
+    ])
+    reopen_calls = []
+    monkeypatch.setattr(BaseEnvironment, "execute", lambda self, *a, **k: next(outcomes))
+    orig_reopen = env._reopen_control_dir
+    monkeypatch.setattr(env, "_reopen_control_dir", lambda: (reopen_calls.append(1), orig_reopen())[1])
+
+    res = env.execute("echo recovered-ok")
+    assert res == {"output": "recovered-ok\n", "returncode": 0}
+    assert len(reopen_calls) == 1
+
+    # Case 2: persistent bind error raises EnvironmentConnectionError so callers evict the backend.
+    monkeypatch.setattr(
+        BaseEnvironment, "execute",
+        lambda self, *a, **k: {"output": bind_err, "returncode": 255},
+    )
+    with pytest.raises(EnvironmentConnectionError, match="SSH control socket bind failed"):
+        env.execute("echo still-broken")
+
+    # Case 3: ordinary remote command exit 255 does NOT retry or raise.
+    calls = []
+    def _normal_255(self, *a, **k):
+        calls.append(1)
+        return {"output": "remote command exited 255\n", "returncode": 255}
+    monkeypatch.setattr(BaseEnvironment, "execute", _normal_255)
+    normal = env.execute("exit 255")
+    assert normal["returncode"] == 255
+    assert len(calls) == 1
+
+
+@pytest.mark.platforms("posix")
+def test_real_ssh_recovers_after_control_dir_deleted(monkeypatch, short_root):
+    import shutil
+
+    host = os.getenv("HERMES_TEST_SSH_HOST")
+    user = os.getenv("HERMES_TEST_SSH_USER")
+    if not host or not user:
+        pytest.skip("requires the disposable sshd from scripts/ci/start_test_sshd.sh")
+    explicit = short_root / "live-ctrl"
+    monkeypatch.setenv("HERMES_SSH_CONTROL_DIR", str(explicit))
+    env = ssh_env.SSHEnvironment(
+        host=host, user=user, port=int(os.getenv("HERMES_TEST_SSH_PORT", "22")),
+        key_path=os.getenv("HERMES_TEST_SSH_KEY", ""), sync_files=False,
+    )
+    try:
+        first = env.execute("printf first-ok")
+        assert first["returncode"] == 0 and "first-ok" in first["output"]
+        assert env.control_dir == explicit and explicit.is_dir()
+
+        # Close active mux master and delete the entire control directory (simulating scratch prune).
+        env.cleanup()
+        shutil.rmtree(explicit, ignore_errors=True)
+        assert not explicit.exists()
+
+        # Reusing the SAME SSHEnvironment instance must self-heal and succeed.
+        second = env.execute("printf healed-ok")
+        assert second["returncode"] == 0 and "healed-ok" in second["output"]
+        assert explicit.is_dir()
+    finally:
+        env.cleanup()
