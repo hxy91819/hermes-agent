@@ -1,3 +1,4 @@
 # Candidate-only branch; fork/main and the existing fork-tooling refs are unchanged.
 base v0.22.5
 fork-v0.22.5-20261111.1 fork-only # retained runtime ports plus final-response MEDIA; opt-in candidate
+fork-v0.22.5-20261130.1 fork-only # keep SSH ControlMaster socket dir out of auto-pruned scratch and self-heal on bind failure
