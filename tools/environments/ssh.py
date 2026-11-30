@@ -1,6 +1,7 @@
 """SSH remote execution environment with ControlMaster connection persistence."""
 
 import contextlib
+import contextvars
 import hashlib
 import logging
 import os
@@ -10,7 +11,6 @@ import shutil
 import stat
 import subprocess
 import tempfile
-import threading
 from pathlib import Path
 from typing import Iterable
 
@@ -40,6 +40,12 @@ _SSH_CONTROL_BIND_RE = re.compile(r"unix_listener:\s+cannot bind to path\s+(.+?)
 
 # Module-level binding: tests patch ``ssh._load_hermes_env_vars`` to fake the .env file.
 _load_hermes_env_vars = load_hermes_env_vars
+
+# Per-call (values, unset_names, [control_socket]) passed from SSHEnvironment.execute() across
+# BaseEnvironment's deadline worker thread (run_bounded_sync copies contextvars).
+_CALL_SSH_PLAN: contextvars.ContextVar[
+    tuple[dict[str, str], tuple[str, ...], list[Path]] | None
+] = contextvars.ContextVar("_hermes_ssh_call_plan", default=None)
 
 
 def _ensure_ssh_available() -> None:
@@ -206,7 +212,6 @@ class SSHEnvironment(BaseEnvironment):
         _socket_id = hashlib.sha256(socket_key.encode()).hexdigest()[:16]
         self._socket_id = _socket_id
         self.control_socket = self.control_dir / f"{_socket_id}.sock"
-        self._thread_local = threading.local()
         _ensure_ssh_available()
         self._establish_connection()
         if probe_only:
@@ -298,13 +303,6 @@ class SSHEnvironment(BaseEnvironment):
             return False
         return res.returncode == 0
 
-    def _call_state(self) -> threading.local:
-        state = getattr(self, "_thread_local", None)
-        if state is None:
-            state = threading.local()
-            self._thread_local = state
-        return state
-
     def _handle_control_bind_failure(
         self,
         socket_path: Path,
@@ -333,13 +331,23 @@ class SSHEnvironment(BaseEnvironment):
             retry_hint="SSH control socket directory was rebuilt and the stale backend will be evicted — retry the command.",
         )
 
-    def _build_ssh_command(self, extra_args: list | None = None, send_env: Iterable[str] = ()) -> list:
+    def _build_ssh_command(
+        self,
+        extra_args: list | None = None,
+        send_env: Iterable[str] = (),
+        *,
+        control_socket_box: list[Path] | None = None,
+    ) -> list:
         send_env = tuple(sorted(send_env))
         cmd = ["ssh"]
         if _SSH_MULTIPLEX:
             self._ensure_control_dir()
-            socket_path = self._control_socket_for(send_env)
-            self._call_state().last_control_socket = socket_path
+            if control_socket_box is not None and control_socket_box[0].parent == self.control_dir:
+                socket_path = control_socket_box[0]
+            else:
+                socket_path = self._control_socket_for(send_env)
+                if control_socket_box is not None:
+                    control_socket_box[0] = socket_path
             cmd.extend(["-o", f"ControlPath={socket_path}",
                         "-o", "ControlMaster=auto", "-o", "ControlPersist=300"])
         cmd.extend(["-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new", "-o", "ConnectTimeout=10"])
@@ -352,11 +360,14 @@ class SSHEnvironment(BaseEnvironment):
 
     def _run_ssh(self, remote_cmd: str, timeout: float) -> subprocess.CompletedProcess:
         """Run one remote shell command over the multiplexed connection, capturing output."""
-        call_state = self._call_state()
-        call_state.last_control_socket = None
-        result = run_capture(self._build_ssh_command() + [remote_cmd], timeout=timeout)
-        socket_path = call_state.last_control_socket or self.control_socket
-        self._handle_control_bind_failure(socket_path, result.returncode, result.stderr)
+        if _SSH_MULTIPLEX:
+            self._ensure_control_dir()
+        socket_box = [self._control_socket_for(())]
+        result = run_capture(
+            self._build_ssh_command(control_socket_box=socket_box) + [remote_cmd],
+            timeout=timeout,
+        )
+        self._handle_control_bind_failure(socket_box[0], result.returncode, result.stderr)
         return result
 
     def _run_ssh_checked(self, remote_cmd: str, timeout: float, reason: str, subject: str) -> None:
@@ -522,12 +533,17 @@ class SSHEnvironment(BaseEnvironment):
             self._sync_manager.sync()  # rate-limited internally
 
     def execute(self, command: str, cwd: str = "", **kwargs) -> dict:
-        call_state = self._call_state()
-        call_state.last_control_socket = None
-        result = super().execute(command, cwd=cwd, **kwargs)
-        socket_path = call_state.last_control_socket or self.control_socket
+        values, unset_names = resolve_passthrough_env(hermes_env_loader=_load_hermes_env_vars)
+        if _SSH_MULTIPLEX:
+            self._ensure_control_dir()
+        socket_box = [self._control_socket_for(tuple(sorted(values)))]
+        token = _CALL_SSH_PLAN.set((values, unset_names, socket_box))
+        try:
+            result = super().execute(command, cwd=cwd, **kwargs)
+        finally:
+            _CALL_SSH_PLAN.reset(token)
         self._handle_control_bind_failure(
-            socket_path, result.get("returncode"), result.get("output"),
+            socket_box[0], result.get("returncode"), result.get("output"),
         )
         return result
 
@@ -538,10 +554,17 @@ class SSHEnvironment(BaseEnvironment):
         client's env carries the values, so secrets never enter the remote ``bash -c`` argv. The
         remote sshd must ``AcceptEnv`` them (#14091). Profile-scoped names missing from the active
         scope are unset remotely so a shared host cannot serve another profile's value."""
-        values, unset_names = resolve_passthrough_env(hermes_env_loader=_load_hermes_env_vars)
+        plan = _CALL_SSH_PLAN.get()
+        if plan is not None:
+            values, unset_names, socket_box = plan
+        else:
+            values, unset_names = resolve_passthrough_env(hermes_env_loader=_load_hermes_env_vars)
+            socket_box = None
         if hasattr(self, "_sync_base"):
             cmd_string = f"export HERMES_HOME={shlex.quote(self._sync_base)}; " + cmd_string
-        cmd = self._build_ssh_command(send_env=values) + bash_argv(shlex.quote(prepend_unset(cmd_string, unset_names)), login)
+        cmd = self._build_ssh_command(send_env=values, control_socket_box=socket_box) + bash_argv(
+            shlex.quote(prepend_unset(cmd_string, unset_names)), login,
+        )
         client_env = client_env_with(values)
         return _popen_bash(cmd, stdin_data, env=client_env) if client_env is not None else _popen_bash(cmd, stdin_data)
 

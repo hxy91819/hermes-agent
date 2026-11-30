@@ -232,33 +232,33 @@ def test_execute_and_run_ssh_rebuild_and_evict_without_replay_on_bind_error(monk
         "No such file or directory\r\n"
     )
 
-    # Case 1: dead master + missing control dir -> NO replay (runs ONCE), rebuilds dir, raises EnvironmentConnectionError.
-    shutil.rmtree(explicit)
+    # Case 1: dead master + control dir disappears mid-call -> NO replay (runs ONCE), rebuilds dir, raises EnvironmentConnectionError.
     exec_calls = []
     def _fail_once(self, *a, **k):
         exec_calls.append(1)
+        shutil.rmtree(explicit, ignore_errors=True)
         return {"output": bind_err, "returncode": 255}
     monkeypatch.setattr(BaseEnvironment, "execute", _fail_once)
     with pytest.raises(EnvironmentConnectionError, match="SSH control socket bind failed"):
         env.execute("echo write-once")
     assert len(exec_calls) == 1
-    assert explicit.is_dir()
+    assert env.control_dir == explicit and explicit.is_dir()
 
     # Next call succeeds after control dir was rebuilt.
     monkeypatch.setattr(BaseEnvironment, "execute", lambda self, *a, **k: {"output": "next-ok\n", "returncode": 0})
     assert env.execute("echo next-ok") == {"output": "next-ok\n", "returncode": 0}
 
     # Case 2: _run_ssh behaves consistently (NO replay, rebuilds dir, raises EnvironmentConnectionError).
-    shutil.rmtree(explicit)
     run_calls = []
     def _fake_run_capture(cmd, timeout=10):
         run_calls.append(cmd)
+        shutil.rmtree(explicit, ignore_errors=True)
         return subprocess.CompletedProcess(cmd, 255, stdout="", stderr=bind_err)
     monkeypatch.setattr(ssh_env, "run_capture", _fake_run_capture)
     with pytest.raises(EnvironmentConnectionError, match="SSH control socket bind failed"):
         env._run_ssh("echo probe", timeout=5)
     assert len(run_calls) == 1
-    assert explicit.is_dir()
+    assert env.control_dir == explicit and explicit.is_dir()
 
     # Case 3: live ControlMaster + identical unix_listener text + exit 255 -> NO replay, NO eviction.
     monkeypatch.setattr(env, "_control_master_is_alive", lambda _sock: True)
@@ -288,6 +288,57 @@ def test_execute_and_run_ssh_rebuild_and_evict_without_replay_on_bind_error(monk
         res = env.execute("exit 255")
         assert res["returncode"] == 255
         assert len(calls) == 1
+
+
+@pytest.mark.platforms("posix")
+def test_send_env_variant_bind_error_across_deadline_worker_rebuilds_and_evicts(monkeypatch, short_root):
+    import shutil
+    import subprocess
+    import threading
+
+    monkeypatch.setattr(ssh_env.shutil, "which", lambda _name: "/usr/bin/ssh")
+    monkeypatch.setattr(ssh_env.SSHEnvironment, "_establish_connection", lambda self: None)
+    monkeypatch.setattr(ssh_env.SSHEnvironment, "_detect_remote_home", lambda self: "/root")
+    monkeypatch.setattr(ssh_env.SSHEnvironment, "init_session", lambda self: None)
+
+    explicit = short_root / "ctrl-sendenv"
+    monkeypatch.setenv("HERMES_SSH_CONTROL_DIR", str(explicit))
+    env = ssh_env.SSHEnvironment(host="127.0.0.1", user="root", sync_files=False)
+
+    send_env_values = {"CUSTOM_API_TOKEN": "secret-val"}
+    monkeypatch.setattr(ssh_env, "resolve_passthrough_env", lambda **_k: (send_env_values, ()))
+    expected_variant = env._control_socket_for(("CUSTOM_API_TOKEN",))
+    assert expected_variant != env.control_socket
+
+    caller_tid = threading.get_ident()
+    observed = {"worker_tid": None, "spawn_count": 0, "control_path": None}
+
+    def _fake_popen_bash(cmd, stdin_data=None, env=None):
+        observed["worker_tid"] = threading.get_ident()
+        observed["spawn_count"] += 1
+        for arg in cmd:
+            if arg.startswith("ControlPath="):
+                observed["control_path"] = arg.split("=", 1)[1]
+        # Simulate control dir gone right when ssh tries to bind its variant ControlPath.
+        shutil.rmtree(explicit, ignore_errors=True)
+        err = f"unix_listener: cannot bind to path {expected_variant}.deadbeef01234567: No such file or directory\n"
+        return subprocess.Popen(
+            ["/bin/sh", "-c", f"printf '%s' {ssh_env.shlex.quote(err)} >&2; exit 255"],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+        )
+
+    master_checks = []
+    monkeypatch.setattr(ssh_env, "_popen_bash", _fake_popen_bash)
+    monkeypatch.setattr(env, "_control_master_is_alive", lambda sock: (master_checks.append(sock), False)[1])
+
+    with pytest.raises(EnvironmentConnectionError, match="SSH control socket bind failed"):
+        env.execute("echo hi")
+
+    assert observed["worker_tid"] != caller_tid, "BaseEnvironment.execute should run _run_bash on deadline worker"
+    assert observed["spawn_count"] == 1
+    assert observed["control_path"] == str(expected_variant)
+    assert master_checks == [expected_variant]
+    assert explicit.is_dir()
 
 
 @pytest.mark.platforms("posix")
