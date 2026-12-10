@@ -17,6 +17,7 @@ from typing import Any
 
 from tui_gateway import server
 from agent.message_sanitization import _sanitize_surrogates
+from tui_gateway.contracts import CANONICAL_METHODS, METHODS
 from tui_gateway.event_replay import replay_epoch
 from tui_gateway.transport import serialize_frame
 from tui_gateway.ws_legacy_fallback import dispatch_legacy, legacy_fallback_allowed
@@ -284,6 +285,16 @@ def _is_unknown_method(resp) -> bool:
     return isinstance(error, dict) and error.get("code") == -32601
 
 
+def _log_rpc_error(resp: Any, method: Any) -> None:
+    error = resp.get("error") if isinstance(resp, dict) else None
+    code = error.get("code") if isinstance(error, dict) else None
+    if type(code) is not int:
+        return
+    # The method field itself is client-controlled. Only catalogued names are log-safe.
+    known = isinstance(method, str) and (method in METHODS or method in CANONICAL_METHODS)
+    _log.warning("ws rpc failed method=%s code=%s", method if known else "<unknown>", code)
+
+
 def _disable_nagle(ws: Any) -> None:
     """Disable Nagle + enable TCP keepalive on the raw socket (best-effort). Without TCP_NODELAY the kernel
     coalesces small per-token frames, so a burst after the model's think-pause lands in one tick and no
@@ -395,6 +406,7 @@ async def handle_ws(ws: Any, *, auth_identity: dict | None = None, subprotocol: 
                              "ws dispatch-crash reply send failed peer=%s id=%s method=%s", peer, req_id, req_method)
                 continue
             if resp is not None:
+                _log_rpc_error(resp, req_method)
                 await _reply(resp, "send_failed_after_response",
                              "ws response send failed peer=%s id=%s method=%s", peer, req_id, req_method)
 
